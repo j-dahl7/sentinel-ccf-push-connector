@@ -12,8 +12,11 @@ Use an isolated tooling checkout. The helper refuses a different commit, modifie
 
 ```powershell
 git clone --filter=blob:none --sparse https://github.com/Azure/Azure-Sentinel.git ../azure-sentinel-tooling
+if ($LASTEXITCODE -ne 0) { throw 'Tooling checkout failed.' }
 git -C ../azure-sentinel-tooling sparse-checkout set Tools/Create-Azure-Sentinel-Solution Solutions/Templates
+if ($LASTEXITCODE -ne 0) { throw 'Tooling checkout failed.' }
 git -C ../azure-sentinel-tooling checkout f6cc4352c34b84d781735967808cfc953376e7f2
+if ($LASTEXITCODE -ne 0) { throw 'Tooling checkout failed.' }
 ./scripts/Build-CCFPackage.ps1 -AzureSentinelRoot ../azure-sentinel-tooling
 ```
 
@@ -143,6 +146,11 @@ production use.
 
 ## Quick Start
 
+For an existing workspace the preview checks connector, rule and workbook
+collisions before deployment. For new workspaces the workspace collections
+are unavailable until deployment. Review the subsequent checks before
+relying on the resources. Each rule must return its requested Boolean state.
+
 Preview the deployment:
 
 ```powershell
@@ -159,16 +167,16 @@ Read the preview output, then deploy:
 ./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "ccf-push-lab"
 ```
 
-Then package and activate the connector, push the feed and validate:
+Follow Microsoft's CCF Push guide to build a solution from the four connector
+files, deploy the generated package to the verified workspace, and activate
+it in the portal. Store the one-time credentials securely before proceeding.
+The connector requests workspace read, write and delete permissions. Review
+each grant. Run setup and tests in a clean PowerShell session. Enter only
+nonsecret values below. Use the tenant GUID, never a domain name.
 
 ```powershell
-# Follow Microsoft's current CCF Push guide to place the four connector/*.json
-# files into an Azure-Sentinel solution, build it with the official tooling,
-# deploy the generated package to this workspace, and click its portal button.
-# Then configure the one-time credentials without committing them:
 $env:CCF_TENANT_ID = "<tenant-id>"
 $env:CCF_CLIENT_ID = "<client-id>"
-$env:CCF_CLIENT_SECRET = Read-Host "CCF client secret" -MaskInput
 $env:CCF_DCE_URI = "<dce-uri>"
 $env:CCF_DCR_ID = "<dcr-immutable-id>"
 
@@ -176,7 +184,9 @@ $env:CCF_DCR_ID = "<dcr-immutable-id>"
 # Install into a virtual environment beside the checkout. On Windows, python3 can be
 # the Microsoft Store alias; Debian, Ubuntu and Homebrew Python refuse a global pip install.
 $ErrorActionPreference = 'Stop'
+Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue
 $sysPy = if (-not $IsWindows) { 'python3' } elseif (Get-Command py -ErrorAction SilentlyContinue) { 'py' } else { 'python' }
+if ($sysPy -eq 'py' -and -not (& { $PSNativeCommandUseErrorActionPreference = $false; $null = py --version 2>$null; $LASTEXITCODE -eq 0 })) { $sysPy = 'python' }
 & $sysPy -m venv ../ccf-sender-venv
 if ($LASTEXITCODE -ne 0) { throw 'Creating the sender virtual environment failed.' }
 $py = if ($IsWindows) { '../ccf-sender-venv/Scripts/python.exe' } else { '../ccf-sender-venv/bin/python' }
@@ -184,11 +194,21 @@ $py = if ($IsWindows) { '../ccf-sender-venv/Scripts/python.exe' } else { '../ccf
 if ($LASTEXITCODE -ne 0) { throw 'Installing sender dependencies failed.' }
 & $py -m unittest discover -s ./tests -v
 if ($LASTEXITCODE -ne 0) { throw 'Sender offline tests failed; ingestion was not attempted.' }
-& $py ./scripts/Send-ThreatIntel.py
-if ($LASTEXITCODE -ne 0) { throw 'Threat-intelligence ingestion failed.' }
+try {
+    $env:CCF_CLIENT_SECRET = Read-Host "CCF client secret" -MaskInput
+    & $py ./scripts/Send-ThreatIntel.py
+    if ($LASTEXITCODE -ne 0) { throw 'Threat-intelligence ingestion failed.' }
+} finally {
+    Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue
+}
+```
 
+After ingestion, validate using the same verified subscription.
+
+```powershell
 # Validate
 az extension add --name log-analytics
+if ($LASTEXITCODE -ne 0) { throw 'Extension installation failed.' }
 ./scripts/Test-CCFPush.ps1 -ProjectName "ccf-push-lab"
 ```
 
@@ -338,6 +358,11 @@ After reviewing the preview, run the cleanup:
 ```powershell
 ./scripts/Deploy-Lab.ps1 -ProjectName "ccf-push-lab" -Destroy
 ```
+
+**The entire resource group is deleted**, including unrelated resources
+added later. Review the inventory and full group ID, verify that the group is
+dedicated to this lab and stop if any resource is unexpected. The snapshot
+cannot prevent concurrent changes.
 
 `-Destroy -WhatIf` makes read-only checks and deletes nothing. The live command
 requires the local manifest plus an exact subscription, tenant, group name, and

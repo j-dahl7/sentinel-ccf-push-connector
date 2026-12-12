@@ -41,7 +41,9 @@ STAGE_FAILURES = (
 )
 SENDER_SETUP = (
     "$ErrorActionPreference = 'Stop'",
+    "Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue",
     PYTHON_CHOICE,
+    "if ($sysPy -eq 'py' -and -not (& { $PSNativeCommandUseErrorActionPreference = $false; $null = py --version 2>$null; $LASTEXITCODE -eq 0 })) { $sysPy = 'python' }",
     CREATE_VENV,
     f"if ($LASTEXITCODE -ne 0) {{ throw '{STAGE_FAILURES[0][1]}' }}",
     "$py = if ($IsWindows) { '../ccf-sender-venv/Scripts/python.exe' } else { '../ccf-sender-venv/bin/python' }",
@@ -49,8 +51,13 @@ SENDER_SETUP = (
     f"if ($LASTEXITCODE -ne 0) {{ throw '{STAGE_FAILURES[1][1]}' }}",
     RUN_TESTS,
     f"if ($LASTEXITCODE -ne 0) {{ throw '{STAGE_FAILURES[2][1]}' }}",
+    'try {',
+    '$env:CCF_CLIENT_SECRET = Read-Host "CCF client secret" -MaskInput',
     RUN_SENDER,
     f"if ($LASTEXITCODE -ne 0) {{ throw '{STAGE_FAILURES[3][1]}' }}",
+    '} finally {',
+    'Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue',
+    '}',
 )
 WHATIF = re.compile(r'\s-WhatIf\b', re.IGNORECASE)
 DEPLOYER_RUN = re.compile(r'^(?:pwsh (?:-\w+ )*|& ?)?\S*\bDeploy-Lab\.ps1\b')
@@ -260,6 +267,9 @@ class SenderSetupBehaviorTests(unittest.TestCase):
                 return (
                     'import os\nfrom pathlib import Path\n'
                     f'stage = {stage!r}\n'
+                    "import sys\n"
+                    "if stage == 'venv' and '--version' in sys.argv: raise SystemExit(0)\n"
+                    "assert ('CCF_CLIENT_SECRET' in os.environ) == (stage == 'sender')\n"
                     "with Path(os.environ['CCF_STAGE_LOG']).open('a', encoding='utf-8') as stream:\n"
                     "    stream.write(stage + '\\n')\n"
                     "raise SystemExit(42 if os.environ.get('CCF_FAIL_STAGE') == stage else 0)\n"
@@ -290,7 +300,9 @@ class SenderSetupBehaviorTests(unittest.TestCase):
                         "$ErrorActionPreference = 'Continue'",
                         '$PSNativeCommandUseErrorActionPreference = $false',
                         'Set-Location -LiteralPath $env:CCF_TEST_CHECKOUT',
+                        "function Read-Host { 'mocked-secret' }",
                         *setup,
+                        "if (Test-Path Env:CCF_CLIENT_SECRET) { throw 'Credential retained' }",
                         "'SETUP_COMPLETED'",
                     ])
                     result = run_pwsh(script, CCF_TEST_CHECKOUT=str(checkout), CCF_STAGE_LOG=str(log),
@@ -399,6 +411,7 @@ foreach ($statement in $statements) { . ([scriptblock]::Create($statement.Extent
                 # A python.org install without "Add Python to PATH": only the launcher works.
                 (dict(py=(0, 'Python 3.12.97'), python=self.STORE_ALIAS, python3=self.STORE_ALIAS),
                  'Python (py): Python 3.12.97'),
+                (dict(py=(1,'No installed Python found'), python=(0, 'Python 3.12.98')), 'Python (python): Python 3.12.98'),
                 # A Microsoft Store install has no py launcher.
                 (dict(python=(0, 'Python 3.12.98'), python3=self.STORE_ALIAS), 'Python (python): Python 3.12.98'),
                 (dict(python=self.STORE_ALIAS, python3=self.STORE_ALIAS), "Python 3 not found as 'python'"),
@@ -435,10 +448,11 @@ foreach ($statement in $statements) { . ([scriptblock]::Create($statement.Extent
 $ErrorActionPreference = 'Stop'
 function global:az {
     $global:LASTEXITCODE = 0
+    if ($args[0] -eq 'resource' -and $args[1] -eq 'list') { return '[]' }
     if ($args[0] -eq 'account') { return '{"id":"sub","tenantId":"tenant","name":"Fixture"}' }
     if ($args[0] -eq 'group' -and $args[1] -eq 'exists') { return 'true' }
     if ($args[0] -eq 'group' -and $args[1] -eq 'show') {
-        return '{"name":"audit-test-rg","tags":{"nlzt-owner":"00000000-0000-0000-0000-000000000001"}}'
+        return '{"id":"/subscriptions/sub/resourceGroups/audit-test-rg","name":"audit-test-rg","tags":{"nlzt-owner":"00000000-0000-0000-0000-000000000001"}}'
     }
     throw 'MUTATION OR UNEXPECTED CALL REFUSED BY TEST'
 }
