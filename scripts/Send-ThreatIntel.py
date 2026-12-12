@@ -25,6 +25,7 @@ FEODO_URL = "https://feodotracker.abuse.ch/downloads/ipblocklist.json"
 BATCH_SIZE = 100
 MAX_RETRIES = 3
 RETRY_DELAY = 5
+MAX_RETRY_AFTER = 60
 AZURE_INGEST_HOST_SUFFIX = ".ingest.monitor.azure.com"
 DCR_ID_PATTERN = re.compile(r"dcr-[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 STREAM_NAME_PATTERN = re.compile(r"Custom-[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -48,15 +49,22 @@ def get_env(name: str, default: str | None = None) -> str:
 
 def get_oauth_token(tenant_id: str, client_id: str, client_secret: str) -> str:
     """Acquire OAuth 2.0 token via client credentials flow."""
+    if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", tenant_id) or not int(tenant_id.replace("-", ""), 16):
+        raise ValueError("CCF_TENANT_ID must be a nonzero tenant GUID")
     url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
     resp = requests.post(url, data={
         "grant_type": "client_credentials",
         "client_id": client_id,
         "client_secret": client_secret,
         "scope": "https://monitor.azure.com//.default",
-    }, timeout=30)
-    resp.raise_for_status()
-    return resp.json()["access_token"]
+    }, timeout=30, allow_redirects=False)
+    if resp.status_code != 200:
+        raise ValueError(f"Token request failed (HTTP {resp.status_code})")
+    payload = resp.json()
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip() or any(c.isspace() for c in token):
+        raise ValueError("Missing or invalid access token")
+    return token
 
 
 def fetch_indicators() -> list[dict]:
@@ -221,28 +229,26 @@ def send_batch(
                 timeout=60,
                 allow_redirects=False,
             )
-            if resp.status_code == 429:
-                retry_value = resp.headers.get("Retry-After", str(RETRY_DELAY))
-                retry_after = int(retry_value) if retry_value.isdigit() else RETRY_DELAY
-                if attempt == MAX_RETRIES:
-                    resp.raise_for_status()
-                print(f"  Rate limited, retrying in {retry_after}s (attempt {attempt}/{MAX_RETRIES})")
-                time.sleep(retry_after)
-                continue
-            if not 200 <= resp.status_code < 300:
-                if 300 <= resp.status_code < 400:
-                    raise requests.exceptions.HTTPError(
-                        f"Refusing ingestion redirect (HTTP {resp.status_code})",
-                        response=resp,
-                    )
-                resp.raise_for_status()
-            return resp.status_code
-        except requests.exceptions.RequestException as e:
-            if attempt < MAX_RETRIES:
-                print(f"  Error: {e}, retrying in {RETRY_DELAY}s (attempt {attempt}/{MAX_RETRIES})")
-                time.sleep(RETRY_DELAY)
-            else:
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if attempt == MAX_RETRIES:
                 raise
+            delay = RETRY_DELAY
+        else:
+            if 200 <= resp.status_code < 300:
+                return resp.status_code
+            if resp.status_code not in (408, 429, 500, 502, 503, 504) or attempt == MAX_RETRIES:
+                raise requests.exceptions.HTTPError(
+                    f"Ingestion refused (HTTP {resp.status_code})", response=resp
+                )
+            delay = RETRY_DELAY
+            if resp.status_code == 429:
+                seconds = resp.headers.get("Retry-After", "")
+                if seconds.isascii() and seconds.isdecimal():
+                    if len(seconds) > 6 or int(seconds) > MAX_RETRY_AFTER:
+                        raise requests.exceptions.HTTPError("Retry-After exceeds the wait budget", response=resp)
+                    delay = int(seconds)
+        print(f"  Transient failure, retrying in {delay}s (attempt {attempt}/{MAX_RETRIES})")
+        time.sleep(delay)
     raise RuntimeError("Batch ingestion exhausted all retry attempts")
 
 
