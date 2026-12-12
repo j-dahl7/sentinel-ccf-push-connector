@@ -122,7 +122,7 @@ function Get-AzureResourceGroup {
     $previousPreference = $PSNativeCommandUseErrorActionPreference
     try {
         $PSNativeCommandUseErrorActionPreference = $false
-        $existsOutput = az group exists --name $Name --output tsv
+        $existsOutput = az group exists --name $Name --subscription $subscriptionId --output tsv
         if ($LASTEXITCODE -ne 0) {
             throw "Azure group existence lookup failed for '$Name'; refusing to treat a failed read as absence."
         }
@@ -131,7 +131,7 @@ function Get-AzureResourceGroup {
         if ($exists -cne 'true') {
             throw "Azure returned an unexpected group-existence response for '$Name'."
         }
-        $json = az group show --name $Name --output json
+        $json = az group show --name $Name --subscription $subscriptionId --output json
         if ($LASTEXITCODE -ne 0) {
             throw "Azure group state lookup failed for '$Name'; refusing to continue with incomplete state."
         }
@@ -157,31 +157,7 @@ function Get-LabResourceGuid {
     return [guid]::new([byte[]]$hash[0..15]).ToString()
 }
 
-function Get-PagedAzRestValues {
-    param([Parameter(Mandatory)] [string]$InitialUrl)
-
-    $items = [System.Collections.Generic.List[object]]::new()
-    $nextUrl = $InitialUrl
-    $pageCount = 0
-    while ($nextUrl) {
-        $pageCount++
-        if ($pageCount -gt 100) {
-            throw 'Azure REST pagination exceeded 100 pages. Refusing an unbounded inventory request.'
-        }
-        if ($nextUrl -match '^https?://') {
-            $parsed = [uri]$nextUrl
-            if ($parsed.Scheme -ne 'https' -or $parsed.Host -ne 'management.azure.com' -or $parsed.UserInfo) {
-                throw "Azure returned an untrusted pagination URL '$nextUrl'."
-            }
-        }
-        $page = az rest --method GET --url $nextUrl | ConvertFrom-Json
-        foreach ($item in @($page.value)) {
-            $items.Add($item)
-        }
-        $nextUrl = [string]$page.nextLink
-    }
-    return @($items)
-}
+. (Join-Path $ScriptDir 'Private-Inventory.ps1')
 
 function Assert-StateMatchesAccount {
     param(
@@ -189,7 +165,8 @@ function Assert-StateMatchesAccount {
         [Parameter(Mandatory)] [object]$Account
     )
 
-    if ($State.schemaVersion -ne 1 -or
+    if ($State.subscriptionId -isnot [string] -or $State.tenantId -isnot [string] -or
+        $State.ownerToken -isnot [string] -or $State.schemaVersion -ne 1 -or
         $State.projectName -ne $ProjectName -or
         $State.resourceGroup -ne $ResourceGroup -or
         $State.workspaceName -ne $WorkspaceName -or
@@ -206,7 +183,8 @@ function Assert-OwnedResourceGroup {
         [Parameter(Mandatory)] [object]$State
     )
 
-    if ($Group.name -ne $State.resourceGroup -or $Group.tags.'nlzt-owner' -ne $State.ownerToken) {
+    if ($Group.id -isnot [string] -or $Group.id -ne $groupId -or $Group.tags.'nlzt-owner' -isnot [string] -or
+        $Group.name -ne $State.resourceGroup -or $Group.tags.'nlzt-owner' -ne $State.ownerToken) {
         throw "Resource group '$ResourceGroup' exists without this lab's exact ownership token. Refusing to adopt, overwrite, or delete it."
     }
 }
@@ -248,208 +226,38 @@ function Assert-ConnectorArtifacts {
     }
 }
 
-Write-Host "`n=== CCF Push Connector Lab ===" -ForegroundColor Cyan
-Write-Host "Project:        $ProjectName"
-Write-Host "Resource Group: $ResourceGroup"
-Write-Host "Location:       $Location"
-Write-Host ""
-
-# --- Pre-flight checks ---
-Write-Host "[0/6] Pre-flight checks..." -ForegroundColor Yellow
-
-$account = az account show | ConvertFrom-Json
-if (-not $account) {
-    Write-Error "Not logged in. Run 'az login' first."
-}
-Write-Host "  Subscription: $($account.name) ($($account.id))" -ForegroundColor DarkGray
-
-$state = $null
-if (Test-Path -LiteralPath $StatePath) {
-    try {
-        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+function Assert-ConnectorInventory {
+    param([string]$WorkspaceResourceId)
+    $connectorDefinitions = Get-PagedAzRestValues `
+        -InitialUrl "$workspaceResourceId/providers/Microsoft.SecurityInsights/dataConnectorDefinitions?api-version=2022-09-01-preview"
+    $expectedConnectorTitle = 'Feodotracker Botnet C2 Feed (CCF Push)'
+    $sameTitleConnectors = @($connectorDefinitions | Where-Object {
+        $_.properties.connectorUiConfig.title -eq $expectedConnectorTitle
+    })
+    $exactConnectors = @($connectorDefinitions | Where-Object { $_.name -eq $ConnectorDefinitionName })
+    if ($sameTitleConnectors.Count -gt 1) {
+        throw "Multiple connector definitions already use title '$expectedConnectorTitle'. Refusing an ambiguous deployment."
     }
-    catch {
-        throw "State file '$StatePath' is unreadable or invalid JSON. Refusing to continue."
+    if ($sameTitleConnectors.Count -eq 1 -and $sameTitleConnectors[0].name -ne $ConnectorDefinitionName) {
+        throw "A non-lab connector definition already uses title '$expectedConnectorTitle'. Refusing to adopt or overwrite it."
     }
-    Assert-StateMatchesAccount -State $state -Account $account
-}
-
-$resourceGroupObject = Get-AzureResourceGroup -Name $ResourceGroup
-
-# --- Destroy ---
-if ($Destroy) {
-    if (-not $state) {
-        throw "Ownership state '$StatePath' is missing. Refusing to delete '$ResourceGroup'."
+    if ($exactConnectors.Count -gt 1) {
+        throw "Multiple connector definitions returned ID '$ConnectorDefinitionName'. Refusing to continue."
     }
-    if ($resourceGroupObject) {
-        Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
+    if ($exactConnectors.Count -eq 1 -and (
+        $exactConnectors[0].properties.connectorUiConfig.id -ne $ConnectorDefinitionName -or
+        $exactConnectors[0].properties.connectorUiConfig.publisher -ne 'Nine Lives, Zero Trust (Lab)' -or
+        $exactConnectors[0].properties.connectorUiConfig.title -ne $expectedConnectorTitle
+    )) {
+        throw "Connector definition '$ConnectorDefinitionName' exists without this lab's exact provenance. Refusing to overwrite it."
     }
+    Write-Host "  Connector definition collision check passed" -ForegroundColor Green
+    Write-Host '  Local artifacts were validated; this script does not package or install the connector solution.' -ForegroundColor DarkGray
 
-    if (-not $PSCmdlet.ShouldProcess($ResourceGroup, 'Delete the exact owner-tagged resource group and wait for completion')) {
-        Write-Host "`nCleanup preview complete; no resources were deleted." -ForegroundColor Yellow
-        return
-    }
-
-    if ($resourceGroupObject) {
-        Write-Host "  Deleting owner-tagged resource group: $ResourceGroup"
-        az group delete --name $ResourceGroup --yes --output none
-        az group wait --name $ResourceGroup --deleted
-        if (Get-AzureResourceGroup -Name $ResourceGroup) {
-            throw "Azure still reports resource group '$ResourceGroup' after the deletion wait completed. State was retained."
-        }
-    }
-    Remove-Item -LiteralPath $StatePath -Force
-    Write-Host "`nCleanup complete. The exact owner-tagged resource group was removed and verified." -ForegroundColor Green
-    Write-Host 'Portal-generated tenant objects and GitHub secrets remain manual cleanup items.' -ForegroundColor Yellow
-    return
 }
 
-Assert-ConnectorArtifacts
-Write-Host '  Local CCF artifact consistency: passed' -ForegroundColor DarkGray
-
-if ($resourceGroupObject -and -not $state) {
-    throw "Resource group '$ResourceGroup' already exists but ownership state '$StatePath' is missing. Refusing to adopt, overwrite, or delete it."
-}
-if ($resourceGroupObject) {
-    Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
-}
-
-# Enabling is a second deployment phase, after the generated package creates the table.
-if ($EnableSentinelRules -and -not $SkipSentinel) {
-    if (-not $resourceGroupObject) {
-        throw 'Deploy with rules disabled first, package/activate the connector, validate ingestion, then rerun with -EnableSentinelRules.'
-    }
-    $expectedWorkspaceId = "/subscriptions/$($account.id)/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName"
-    $tables = @(Get-PagedAzRestValues -InitialUrl "$expectedWorkspaceId/tables?api-version=2025-07-01")
-    if (@($tables | Where-Object { $_.name -eq 'FeodoTracker_CL' }).Count -ne 1) {
-        throw 'FeodoTracker_CL is absent or ambiguous. Activate and validate the packaged connector before enabling rules.'
-    }
-}
-
-# Check the interpreter that the printed sender steps (step 6 of the summary) use,
-# without making the optional sender prerequisite fatal to Azure preview. On
-# Windows, python3 and python can be the Microsoft Store alias, which exits with
-# an error when given arguments, so those steps prefer the py launcher.
-$sysPy = if (-not $IsWindows) { 'python3' } elseif (Get-Command py -ErrorAction SilentlyContinue) { 'py' } else { 'python' }
-$pythonVersion = $null
-if (Get-Command $sysPy -ErrorAction SilentlyContinue) {
-    $previousPreference = $PSNativeCommandUseErrorActionPreference
-    try {
-        $PSNativeCommandUseErrorActionPreference = $false
-        $candidateVersion = & $sysPy --version
-        if ($LASTEXITCODE -eq 0 -and $candidateVersion) {
-            $pythonVersion = $candidateVersion
-        }
-    }
-    finally {
-        $PSNativeCommandUseErrorActionPreference = $previousPreference
-    }
-}
-if (-not $pythonVersion) {
-    Write-Host "  Warning: Python 3 not found as '$sysPy', which the sender steps at the end use. Send-ThreatIntel.py requires Python 3.12+" -ForegroundColor Yellow
-} else {
-    Write-Host "  Python ($sysPy): $pythonVersion" -ForegroundColor DarkGray
-}
-
-if (-not $PSCmdlet.ShouldProcess($ResourceGroup, 'Create or update the exact owner-tagged CCF Push lab')) {
-    Write-Host "`nDeployment preview complete; no Azure resources or local state were changed." -ForegroundColor Green
-    return
-}
-
-if (-not $state) {
-    $state = [ordered]@{
-        schemaVersion           = 1
-        projectName             = $ProjectName
-        subscriptionId          = $account.id
-        tenantId                = $account.tenantId
-        resourceGroup           = $ResourceGroup
-        workspaceName           = $WorkspaceName
-        ownerToken              = [guid]::NewGuid().ToString()
-        connectorDefinitionName = $ConnectorDefinitionName
-        workbookId              = $null
-        sentinelRulesEnabled    = $false
-    }
-    $state.workbookId = Get-LabResourceGuid -ResourceKey 'workbook'
-    Write-JsonAtomic -Path $StatePath -Value $state
-    Write-Host "  Created local ownership state: $StatePath" -ForegroundColor DarkGray
-}
-
-# --- Step 1: Deploy infrastructure ---
-Write-Host "`n[1/6] Deploying infrastructure (Bicep)..." -ForegroundColor Yellow
-
-if (-not $resourceGroupObject) {
-    az group create `
-        --name $ResourceGroup `
-        --location $Location `
-        --tags "nlzt-owner=$($state.ownerToken)" 'nlzt-lab=sentinel-ccf-push' `
-        --output none
-    $resourceGroupObject = Get-AzureResourceGroup -Name $ResourceGroup
-    if (-not $resourceGroupObject) {
-        throw "Resource group '$ResourceGroup' was not readable after creation."
-    }
-}
-Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
-Write-Host "  Resource group: $ResourceGroup"
-
-$bicepPath = Join-Path $LabRoot 'bicep' 'main.bicep'
-$deployment = az deployment group create `
-    --resource-group $ResourceGroup `
-    --template-file $bicepPath `
-    --parameters location=$Location projectName=$ProjectName ownerToken=$($state.ownerToken) `
-    --output json | ConvertFrom-Json
-
-if (-not $deployment.properties.outputs.workspaceName.value) {
-    Write-Error "Bicep deployment failed"
-}
-
-$workspaceName = $deployment.properties.outputs.workspaceName.value
-$workspaceResourceId = $deployment.properties.outputs.workspaceResourceId.value
-$workspaceCustomerId = $deployment.properties.outputs.workspaceCustomerId.value
-Write-Host "  Workspace: $workspaceName ($workspaceCustomerId)" -ForegroundColor Green
-
-# --- Step 2: Verify Sentinel onboarding from the owned Bicep deployment ---
-Write-Host "`n[2/6] Verifying Microsoft Sentinel onboarding..." -ForegroundColor Yellow
-$onboardingState = az rest --method GET `
-    --url "$workspaceResourceId/providers/Microsoft.SecurityInsights/onboardingStates/default?api-version=2024-03-01" `
-    | ConvertFrom-Json
-if ($onboardingState.name -ne 'default') {
-    throw 'The owned Bicep deployment did not return the exact Sentinel onboarding state.'
-}
-Write-Host "  Sentinel onboarding verified" -ForegroundColor Green
-
-# --- Step 3: Preflight any separately packaged CCF Push connector ---
-Write-Host "`n[3/6] Preflighting packaged CCF Push connector state..." -ForegroundColor Yellow
-$connectorDefinitions = Get-PagedAzRestValues `
-    -InitialUrl "$workspaceResourceId/providers/Microsoft.SecurityInsights/dataConnectorDefinitions?api-version=2022-09-01-preview"
-$expectedConnectorTitle = 'Feodotracker Botnet C2 Feed (CCF Push)'
-$sameTitleConnectors = @($connectorDefinitions | Where-Object {
-    $_.properties.connectorUiConfig.title -eq $expectedConnectorTitle
-})
-$exactConnectors = @($connectorDefinitions | Where-Object { $_.name -eq $ConnectorDefinitionName })
-if ($sameTitleConnectors.Count -gt 1) {
-    throw "Multiple connector definitions already use title '$expectedConnectorTitle'. Refusing an ambiguous deployment."
-}
-if ($sameTitleConnectors.Count -eq 1 -and $sameTitleConnectors[0].name -ne $ConnectorDefinitionName) {
-    throw "A non-lab connector definition already uses title '$expectedConnectorTitle'. Refusing to adopt or overwrite it."
-}
-if ($exactConnectors.Count -gt 1) {
-    throw "Multiple connector definitions returned ID '$ConnectorDefinitionName'. Refusing to continue."
-}
-if ($exactConnectors.Count -eq 1 -and (
-    $exactConnectors[0].properties.connectorUiConfig.id -ne $ConnectorDefinitionName -or
-    $exactConnectors[0].properties.connectorUiConfig.publisher -ne 'Nine Lives, Zero Trust (Lab)' -or
-    $exactConnectors[0].properties.connectorUiConfig.title -ne $expectedConnectorTitle
-)) {
-    throw "Connector definition '$ConnectorDefinitionName' exists without this lab's exact provenance. Refusing to overwrite it."
-}
-Write-Host "  Connector definition collision check passed" -ForegroundColor Green
-Write-Host '  Local artifacts were validated; this script does not package or install the connector solution.' -ForegroundColor DarkGray
-
-# --- Step 4: Deploy analytics rules ---
-if (-not $SkipSentinel) {
-    Write-Host "`n[4/6] Deploying Sentinel analytics rules..." -ForegroundColor Yellow
-
-    $rules = @(
+function Get-LabRuleDefinitions {
+    return @(
         @{
             displayName = "LAB - New Feed Malware Label Observed"
             description = "Selects a malware label present in the last hour but absent from the preceding 14-day workspace lookback. Ingestion gaps and label changes can produce the same result."
@@ -534,7 +342,7 @@ let ActiveC2 = FeodoTracker_CL
     | where TimeGenerated > ago(7d)
     | where status == "online"
     | where last_seen > ago(7d)
-    | distinct ip_address, malware, port;
+    | distinct ip_address, malware;
 union isfuzzy=true
     (datatable(TimeGenerated:datetime, SourceIP:string, DestinationIP:string, LogSource:string, Details:string)[]),
     (CommonSecurityLog | where TimeGenerated > ago(1d) | where ingestion_time() > ago(1h) | where isnotempty(DestinationIP) | project TimeGenerated, SourceIP, DestinationIP, LogSource = DeviceProduct, Details = Activity)
@@ -546,10 +354,16 @@ union isfuzzy=true
             techniques     = @()
         }
     )
+}
 
+function Get-CheckedContentInventory {
+    param([string]$WorkspaceResourceId, [object[]]$Rules, [bool]$WorkspaceExists)
     $ownerMarker = "[nlzt-owner:$($state.ownerToken)]"
-    $existingRules = @(Get-PagedAzRestValues `
-        -InitialUrl "$workspaceResourceId/providers/Microsoft.SecurityInsights/alertRules?api-version=2024-03-01")
+    $existingRules = @()
+    if ($WorkspaceExists) {
+        $existingRules = @(Get-PagedAzRestValues `
+            -InitialUrl "$workspaceResourceId/providers/Microsoft.SecurityInsights/alertRules?api-version=2024-03-01")
+    }
     $deprecatedRuleNames = @(
         'LAB - New Botnet Family Detected',
         'LAB - C2 Infrastructure Surge',
@@ -589,10 +403,10 @@ union isfuzzy=true
 
     # Generic inventory includes every category but omits displayName. Hydrate
     # each exact resource, preserving the foreign-ID/category ownership check.
-    $workbookInventory = @(az resource list --resource-group $ResourceGroup --resource-type Microsoft.Insights/workbooks --output json | ConvertFrom-Json)
+    $workbookInventory = @(Get-GroupInventory -ResourceType 'Microsoft.Insights/workbooks')
     $existingWorkbooks = @(foreach ($item in $workbookInventory) {
         if (-not $item.id -or $item.type -ne 'Microsoft.Insights/workbooks') { throw 'Unexpected workbook inventory shape.' }
-        $detail = az rest --method GET --url "$($item.id)?api-version=2022-04-01" | ConvertFrom-Json
+        $detail = az rest --method GET --subscription $subscriptionId --url "$($item.id)?api-version=2022-04-01" | ConvertFrom-Json
         if ($detail.id -ne $item.id -or $detail.name -ne $item.name) { throw 'Workbook detail did not match its exact inventoried resource.' }
         $detail
     })
@@ -615,6 +429,233 @@ union isfuzzy=true
     )) {
         throw "Workbook '$($state.workbookId)' exists but its ownership marker does not match this lab. Refusing to overwrite it."
     }
+
+    return @{ Rules=$existingRules; Workbook=$exactWorkbook }
+}
+
+Write-Host "`n=== CCF Push Connector Lab ===" -ForegroundColor Cyan
+Write-Host "Project:        $ProjectName"
+Write-Host "Resource Group: $ResourceGroup"
+Write-Host "Location:       $Location"
+Write-Host ""
+
+# --- Pre-flight checks ---
+Write-Host "[0/6] Pre-flight checks..." -ForegroundColor Yellow
+
+$account = az account show --output json | ConvertFrom-Json -NoEnumerate
+if ($LASTEXITCODE -ne 0 -or $account.id -isnot [string] -or $account.id -notmatch '^[a-z0-9-]+$' -or
+    $account.tenantId -isnot [string] -or [string]::IsNullOrWhiteSpace($account.tenantId)) {
+    Write-Error "Not logged in. Run 'az login' first."
+}
+Write-Host "  Subscription: $($account.name) ($($account.id))" -ForegroundColor DarkGray
+
+$state = $null
+if (Test-Path -LiteralPath $StatePath) {
+    try {
+        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw "State file '$StatePath' is unreadable or invalid JSON. Refusing to continue."
+    }
+    Assert-StateMatchesAccount -State $state -Account $account
+}
+
+$subscriptionId = if ($state) { $state.subscriptionId } else { $account.id }
+$groupId = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"
+$expectedWorkspaceId = "$groupId/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName"
+$resourceGroupObject = Get-AzureResourceGroup -Name $ResourceGroup
+
+# --- Destroy ---
+if ($Destroy) {
+    if (-not $state) {
+        throw "Ownership state '$StatePath' is missing. Refusing to delete '$ResourceGroup'."
+    }
+    if ($resourceGroupObject) {
+        Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
+    }
+
+    Write-Host "Cleanup scope $groupId"
+    if ($resourceGroupObject) {
+        $inventory = @(Get-GroupInventory)
+        Write-Warning "Deleting the entire group also removes unrelated resources. Inventory count $($inventory.Count)."
+        foreach ($resource in $inventory) { Write-Host "  $($resource.id)" }
+    }
+    if (-not $PSCmdlet.ShouldProcess($groupId, 'Delete the exact owner-tagged resource group and wait for completion')) {
+        Write-Host "`nCleanup preview complete; no resources were deleted." -ForegroundColor Yellow
+        return
+    }
+
+    if ($resourceGroupObject) {
+        Write-Host "  Deleting owner-tagged resource group: $ResourceGroup"
+        $freshGroup = Get-AzureResourceGroup -Name $ResourceGroup
+        if (-not $freshGroup) { throw 'Resource group disappeared. State retained for investigation.' }
+        Assert-OwnedResourceGroup -Group $freshGroup -State $state
+        az group delete --name $ResourceGroup --subscription $subscriptionId --yes --output none
+        if ($LASTEXITCODE -ne 0) { throw 'Group deletion failed. State retained.' }
+        az group wait --name $ResourceGroup --deleted --subscription $subscriptionId
+        if ($LASTEXITCODE -ne 0) { throw 'Group deletion wait failed. State retained.' }
+        if (Get-AzureResourceGroup -Name $ResourceGroup) {
+            throw "Azure still reports resource group '$ResourceGroup' after the deletion wait completed. State was retained."
+        }
+    }
+    Remove-Item -LiteralPath $StatePath -Force
+    Write-Host "`nCleanup complete. The exact owner-tagged resource group was removed and verified." -ForegroundColor Green
+    Write-Host 'Portal-generated tenant objects and GitHub secrets remain manual cleanup items.' -ForegroundColor Yellow
+    return
+}
+
+Assert-ConnectorArtifacts
+Write-Host '  Local CCF artifact consistency: passed' -ForegroundColor DarkGray
+
+if ($resourceGroupObject -and -not $state) {
+    throw "Resource group '$ResourceGroup' already exists but ownership state '$StatePath' is missing. Refusing to adopt, overwrite, or delete it."
+}
+if ($resourceGroupObject) {
+    Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
+}
+
+# Enabling is a second deployment phase, after the generated package creates the table.
+if ($EnableSentinelRules -and -not $SkipSentinel) {
+    if (-not $resourceGroupObject) {
+        throw 'Deploy with rules disabled first, package/activate the connector, validate ingestion, then rerun with -EnableSentinelRules.'
+    }
+    $tables = @(Get-PagedAzRestValues -InitialUrl "$expectedWorkspaceId/tables?api-version=2025-07-01")
+    if (@($tables | Where-Object { $_.name -eq 'FeodoTracker_CL' }).Count -ne 1) {
+        throw 'FeodoTracker_CL is absent or ambiguous. Activate and validate the packaged connector before enabling rules.'
+    }
+}
+
+$workspaceExists = $false
+if ($resourceGroupObject) {
+    $workspaceMatches = @(Get-GroupInventory -ResourceType 'Microsoft.OperationalInsights/workspaces' |
+        Where-Object { $_.id -eq $expectedWorkspaceId })
+    $workspaceExists = $workspaceMatches.Count -eq 1
+    if ($workspaceExists) {
+        if ($workspaceMatches[0].tags.'nlzt-owner' -ne $state.ownerToken) {
+            throw 'Workspace lacks the verified ownership marker. Refusing to redeploy.'
+        }
+        Assert-ConnectorInventory -WorkspaceResourceId $expectedWorkspaceId
+    }
+    if (-not $SkipSentinel) {
+        $null = Get-CheckedContentInventory -WorkspaceResourceId $expectedWorkspaceId -Rules @(Get-LabRuleDefinitions) -WorkspaceExists $workspaceExists
+    }
+}
+if (-not $workspaceExists) {
+    Write-Host 'New workspace. Connector and rule checks must wait until after provisioning. New group inventory is unavailable before creation.'
+}
+
+# Check the interpreter that the printed sender steps (step 6 of the summary) use,
+# without making the optional sender prerequisite fatal to Azure preview. On
+# Windows, python3 and python can be the Microsoft Store alias, which exits with
+# an error when given arguments, so those steps prefer the py launcher.
+$sysPy = if (-not $IsWindows) { 'python3' } elseif (Get-Command py -ErrorAction SilentlyContinue) { 'py' } else { 'python' }
+if ($sysPy -eq 'py' -and -not (& { $PSNativeCommandUseErrorActionPreference = $false; $null = py --version 2>$null; $LASTEXITCODE -eq 0 })) { $sysPy = 'python' }
+$pythonVersion = $null
+if (Get-Command $sysPy -ErrorAction SilentlyContinue) {
+    $previousPreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $candidateVersion = & $sysPy --version
+        if ($LASTEXITCODE -eq 0 -and $candidateVersion) {
+            $pythonVersion = $candidateVersion
+        }
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $previousPreference
+    }
+}
+if (-not $pythonVersion) {
+    Write-Host "  Warning: Python 3 not found as '$sysPy', which the sender steps at the end use. Send-ThreatIntel.py requires Python 3.12+" -ForegroundColor Yellow
+} else {
+    Write-Host "  Python ($sysPy): $pythonVersion" -ForegroundColor DarkGray
+}
+
+if (-not $PSCmdlet.ShouldProcess($ResourceGroup, 'Create or update the exact owner-tagged CCF Push lab')) {
+    Write-Host "`nDeployment preview complete; no Azure resources or local state were changed." -ForegroundColor Green
+    return
+}
+
+if (-not $state) {
+    $state = [ordered]@{
+        schemaVersion           = 1
+        projectName             = $ProjectName
+        subscriptionId          = $account.id
+        tenantId                = $account.tenantId
+        resourceGroup           = $ResourceGroup
+        workspaceName           = $WorkspaceName
+        ownerToken              = [guid]::NewGuid().ToString()
+        connectorDefinitionName = $ConnectorDefinitionName
+        workbookId              = $null
+        sentinelRulesEnabled    = $null
+    }
+    $state.workbookId = Get-LabResourceGuid -ResourceKey 'workbook'
+    Write-JsonAtomic -Path $StatePath -Value $state
+    Write-Host "  Created local ownership state: $StatePath" -ForegroundColor DarkGray
+}
+
+# --- Step 1: Deploy infrastructure ---
+Write-Host "`n[1/6] Deploying infrastructure (Bicep)..." -ForegroundColor Yellow
+
+if (-not $resourceGroupObject) {
+    az group create --subscription $subscriptionId `
+        --name $ResourceGroup `
+        --location $Location `
+        --tags "nlzt-owner=$($state.ownerToken)" 'nlzt-lab=sentinel-ccf-push' `
+        --output none
+    $resourceGroupObject = Get-AzureResourceGroup -Name $ResourceGroup
+    if (-not $resourceGroupObject) {
+        throw "Resource group '$ResourceGroup' was not readable after creation."
+    }
+}
+Assert-OwnedResourceGroup -Group $resourceGroupObject -State $state
+Write-Host "  Resource group: $ResourceGroup"
+
+$bicepPath = Join-Path $LabRoot 'bicep' 'main.bicep'
+$deployment = az deployment group create --subscription $subscriptionId `
+    --resource-group $ResourceGroup `
+    --template-file $bicepPath `
+    --parameters location=$Location projectName=$ProjectName ownerToken=$($state.ownerToken) `
+    --output json | ConvertFrom-Json
+
+if (-not $deployment.properties.outputs.workspaceName.value) {
+    Write-Error "Bicep deployment failed"
+}
+
+$workspaceName = $deployment.properties.outputs.workspaceName.value
+$workspaceResourceId = $deployment.properties.outputs.workspaceResourceId.value
+if ($workspaceResourceId -isnot [string] -or $workspaceResourceId -ne $expectedWorkspaceId -or $workspaceName -ne $state.workspaceName) {
+    throw 'Bicep returned a workspace outside the verified scope.'
+}
+$workspaceCustomerId = $deployment.properties.outputs.workspaceCustomerId.value
+Write-Host "  Workspace: $workspaceName ($workspaceCustomerId)" -ForegroundColor Green
+
+# --- Step 2: Verify Sentinel onboarding from the owned Bicep deployment ---
+Write-Host "`n[2/6] Verifying Microsoft Sentinel onboarding..." -ForegroundColor Yellow
+$onboardingState = az rest --method GET --subscription $subscriptionId `
+    --url "$workspaceResourceId/providers/Microsoft.SecurityInsights/onboardingStates/default?api-version=2024-03-01" `
+    | ConvertFrom-Json
+if ($onboardingState.name -ne 'default') {
+    throw 'The owned Bicep deployment did not return the exact Sentinel onboarding state.'
+}
+Write-Host "  Sentinel onboarding verified" -ForegroundColor Green
+
+# --- Step 3: Preflight any separately packaged CCF Push connector ---
+Write-Host "`n[3/6] Preflighting packaged CCF Push connector state..." -ForegroundColor Yellow
+Assert-ConnectorInventory -WorkspaceResourceId $workspaceResourceId
+
+# --- Step 4: Deploy analytics rules ---
+if (-not $SkipSentinel) {
+    Write-Host "`n[4/6] Deploying Sentinel analytics rules..." -ForegroundColor Yellow
+
+    $rules = @(Get-LabRuleDefinitions)
+    $ownerMarker = "[nlzt-owner:$($state.ownerToken)]"
+    $inventory = Get-CheckedContentInventory -WorkspaceResourceId $workspaceResourceId -Rules $rules -WorkspaceExists $true
+    $existingRules = $inventory.Rules
+    $exactWorkbook = $inventory.Workbook
+
+    # Do not leave a stale all-rules verdict if a later PUT or readback fails.
+    $state.sentinelRulesEnabled = $null
+    Write-JsonAtomic -Path $StatePath -Value $state
 
     foreach ($rule in $rules) {
         Write-Host "  Deploying: $($rule.displayName)"
@@ -655,12 +696,21 @@ union isfuzzy=true
         try {
             [System.IO.File]::WriteAllText($bodyFile.FullName, $ruleBody, [System.Text.UTF8Encoding]::new($false))
             $ruleAction = if (@($existingRules | Where-Object { $_.name -eq $rule.ruleId }).Count -eq 1) { 'Updated' } else { 'Created' }
-            $result = az rest --method PUT `
+            $result = az rest --method PUT --subscription $subscriptionId `
                 --url "$workspaceResourceId/providers/Microsoft.SecurityInsights/alertRules/$($rule.ruleId)?api-version=2024-03-01" `
                 --body "@$($bodyFile.FullName)" `
                 --headers 'Content-Type=application/json' | ConvertFrom-Json
             if ($result.name -ne $rule.ruleId) {
                 throw "Azure did not confirm analytics rule '$($rule.ruleId)'."
+            }
+            if ($null -eq $result.properties.enabled) {
+                $result = az rest --method GET --subscription $subscriptionId `
+                    --url "$workspaceResourceId/providers/Microsoft.SecurityInsights/alertRules/$($rule.ruleId)?api-version=2024-03-01" `
+                    --output json | ConvertFrom-Json -NoEnumerate
+            }
+            if ($result.name -ne $rule.ruleId -or $result.properties.enabled -isnot [bool] -or
+                $result.properties.enabled -ne [bool]$EnableSentinelRules) {
+                throw "Azure did not confirm the requested Boolean enabled state for '$($rule.ruleId)'."
             }
             Write-Host "    ${ruleAction}: $($result.name) (enabled=$([bool]$EnableSentinelRules))" -ForegroundColor Green
         }
@@ -680,7 +730,7 @@ if (-not $SkipSentinel) {
 
     $workbookAction = if ($exactWorkbook.Count -eq 1) { 'Updated' } else { 'Created' }
 
-    $workspace = az monitor log-analytics workspace show `
+    $workspace = az monitor log-analytics workspace show --subscription $subscriptionId `
         --resource-group $ResourceGroup `
         --workspace-name $workspaceName | ConvertFrom-Json
 
@@ -703,8 +753,7 @@ if (-not $SkipSentinel) {
     $bodyFile = New-TemporaryFile
     try {
         [System.IO.File]::WriteAllText($bodyFile.FullName, $workbookBody, [System.Text.UTF8Encoding]::new($false))
-        $subscriptionId = ($workspaceResourceId -split '/')[2]
-        $wbResult = az rest --method PUT `
+        $wbResult = az rest --method PUT --subscription $subscriptionId `
             --url "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Insights/workbooks/$($state.workbookId)?api-version=2022-04-01" `
             --body "@$($bodyFile.FullName)" `
             --headers 'Content-Type=application/json' | ConvertFrom-Json
@@ -717,7 +766,7 @@ if (-not $SkipSentinel) {
         Remove-Item -LiteralPath $bodyFile.FullName -Force -ErrorAction SilentlyContinue
     }
 
-    $state.sentinelRulesEnabled = [bool]$EnableSentinelRules
+    $state.sentinelRulesEnabled = $result.properties.enabled
     Write-JsonAtomic -Path $StatePath -Value $state
 } else {
     Write-Host "`n[5/6] Skipping workbook (-SkipSentinel)" -ForegroundColor DarkGray
@@ -749,7 +798,6 @@ Write-Host @"
   5. Set environment variables:
        `$env:CCF_TENANT_ID = "<tenant-id>"
        `$env:CCF_CLIENT_ID = "<client-id>"
-       `$env:CCF_CLIENT_SECRET = Read-Host "CCF client secret" -MaskInput
        `$env:CCF_DCE_URI = "<dce-uri>"
        `$env:CCF_DCR_ID = "<dcr-immutable-id>"
   6. Install the sender into a virtual environment beside the checkout, run the offline
@@ -757,7 +805,9 @@ Write-Host @"
      Debian, Ubuntu and Homebrew Python refuse a global pip install.
        Push-Location -LiteralPath '$quotedLabRoot' -ErrorAction Stop
        `$ErrorActionPreference = 'Stop'
+       Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue
        `$sysPy = if (-not `$IsWindows) { 'python3' } elseif (Get-Command py -ErrorAction SilentlyContinue) { 'py' } else { 'python' }
+       if (`$sysPy -eq 'py' -and -not (& { `$PSNativeCommandUseErrorActionPreference = `$false; `$null = py --version 2>`$null; `$LASTEXITCODE -eq 0 })) { `$sysPy = 'python' }
        & `$sysPy -m venv ../ccf-sender-venv
        if (`$LASTEXITCODE -ne 0) { throw 'Creating the sender virtual environment failed.' }
        `$py = if (`$IsWindows) { '../ccf-sender-venv/Scripts/python.exe' } else { '../ccf-sender-venv/bin/python' }
@@ -765,8 +815,13 @@ Write-Host @"
        if (`$LASTEXITCODE -ne 0) { throw 'Installing sender dependencies failed.' }
        & `$py -m unittest discover -s ./tests -v
        if (`$LASTEXITCODE -ne 0) { throw 'Sender offline tests failed; ingestion was not attempted.' }
-       & `$py ./scripts/Send-ThreatIntel.py
-       if (`$LASTEXITCODE -ne 0) { throw 'Threat-intelligence ingestion failed.' }
+       try {
+           `$env:CCF_CLIENT_SECRET = Read-Host "CCF client secret" -MaskInput
+           & `$py ./scripts/Send-ThreatIntel.py
+           if (`$LASTEXITCODE -ne 0) { throw 'Threat-intelligence ingestion failed.' }
+       } finally {
+           Remove-Item Env:CCF_CLIENT_SECRET -ErrorAction SilentlyContinue
+       }
        Pop-Location
   7. Allow for ingestion latency, then run Test-CCFPush.ps1.
   8. After table/query validation, enable portal-edited rules on Analytics > Active rules.

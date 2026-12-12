@@ -29,6 +29,37 @@ class _Response:
 
 
 class SenderTests(unittest.TestCase):
+    @patch.object(MODULE.requests, "post")
+    def test_token_requires_guid_nonredirect_success_and_token(self, post):
+        for tenant in ("not-a-guid", "00000000-0000-0000-0000-000000000000"):
+            with self.assertRaises(ValueError):
+                MODULE.get_oauth_token(tenant, "client", "synthetic")
+        post.assert_not_called()
+        tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        for status, token in ((307, "ignored"), (401, "ignored"), (200, None), (200, " ")):
+            post.return_value.status_code = status
+            post.return_value.json.return_value = {"access_token": token}
+            with self.assertRaises(ValueError):
+                MODULE.get_oauth_token(tenant, "client", "synthetic")
+            self.assertIs(post.call_args.kwargs["allow_redirects"],False)
+        post.return_value.json.return_value = {"access_token": "ok"}
+        self.assertEqual(MODULE.get_oauth_token(tenant, "client", "synthetic"),"ok")
+
+    @patch.object(MODULE.time, "sleep")
+    def test_permanent_and_excessive_retry_after_stop_without_sleep(self, sleep):
+        for status in (403, 429):
+            with patch.object(MODULE.requests, "post", return_value=_Response(status, {"Retry-After":"7200"})) as post:
+                with self.assertRaises(MODULE.requests.exceptions.HTTPError):
+                    MODULE.send_batch([], "https://example.ingest.monitor.azure.com", "dcr-example", "Custom-Feed", "fixture")
+                self.assertEqual(post.call_count,1)
+        sleep.assert_not_called()
+
+    def test_network_match_deduplicates_feed_ports(self):
+        rows = [("192.0.2.1", "example", port) for port in (443, 8443)]
+        self.assertEqual(len({(ip, family) for ip, family, _ in rows}), 1)
+        rule = (MODULE_PATH.parents[1]/"detection/analytics-rules.kql").read_text(encoding="utf-8")
+        self.assertIn("| distinct ip_address, malware;",rule.split("let ActiveC2 =",1)[1])
+
     def test_transform_normalizes_and_filters_records(self):
         records = MODULE.transform([
             {
@@ -93,7 +124,8 @@ class SenderTests(unittest.TestCase):
                 "token",
             )
 
-        self.assertEqual(post.call_count, MODULE.MAX_RETRIES)
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
         self.assertTrue(all(call.kwargs["allow_redirects"] is False for call in post.call_args_list))
         self.assertTrue(
             all(call.args[0].startswith("https://example.ingest.monitor.azure.com/") for call in post.call_args_list)
@@ -166,8 +198,9 @@ class SenderTests(unittest.TestCase):
         self.assertIn("'nlzt-owner'   = $state.ownerToken", deploy)
         self.assertIn("A non-lab analytics rule already uses display name", deploy)
         self.assertIn("A non-lab workbook already uses title", deploy)
-        self.assertIn("function Get-PagedAzRestValues", deploy)
-        self.assertIn("Azure returned an untrusted pagination URL", deploy)
+        inventory = (MODULE_PATH.parent / "Private-Inventory.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Get-PagedAzRestValues", inventory)
+        self.assertIn("Azure returned an untrusted pagination URL", inventory)
         self.assertNotIn("$existingRuleIdsByName", deploy)
 
     def test_new_label_rule_uses_one_14_day_contract_everywhere(self):
@@ -360,7 +393,20 @@ class SenderTests(unittest.TestCase):
         repo_root = MODULE_PATH.parents[1]
         with tempfile.TemporaryDirectory() as temp_dir:
             copied_root = Path(temp_dir) / "lab"
-            shutil.copytree(repo_root, copied_root)
+            def stage_fixture(source, target):
+                (target / "scripts").mkdir(parents=True)
+                for name in ("Deploy-Lab.ps1", "Private-Inventory.ps1"):
+                    shutil.copy2(source / "scripts" / name, target / "scripts" / name)
+                (target / "connector").mkdir()
+                for name in ("connectorDefinition.json", "table.json", "dcr.json", "dataConnector.json"):
+                    shutil.copy2(source / "connector" / name, target / "connector" / name)
+
+            source = Path(temp_dir) / "checkout"
+            stage_fixture(repo_root, source)
+            record = source / ".ccf-push-lab-state-ccf-push-lab.json"
+            record.write_text('{"subscriptionId":"other"}',encoding="utf-8")
+            stage_fixture(source, copied_root)
+            self.assertEqual(record.read_text(encoding="utf-8"), '{"subscriptionId":"other"}')
             deploy_path = copied_root / "scripts" / "Deploy-Lab.ps1"
             state_path = copied_root / ".ccf-push-lab-state-ccf-push-lab.json"
             harness = textwrap.dedent(
