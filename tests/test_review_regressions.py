@@ -114,7 +114,13 @@ $params=@{ ProjectName='audit-test'; WhatIf=$true }
 if ($env:CCF_TEST_MODE -in 'destroy','drift','pinned') { $params.Destroy=$true }
 if ($env:CCF_TEST_MODE -in 'drift','pinned','rerun') { $params.WhatIf=$false }
 if ($env:CCF_TEST_MODE -eq 'enable') { $params.EnableSentinelRules=$true }
-& $env:CCF_TEST_DEPLOY @params
+# Keep the original exception message independent of terminal width and ANSI
+# formatting. The default error view can wrap a phrase across decorated lines.
+try { & $env:CCF_TEST_DEPLOY @params }
+catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
 if ($env:CCF_TEST_MODE -eq 'pinned' -and -not $global:waited) { throw 'Pinned cleanup was incomplete' }
 '''
             return subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',harness],
@@ -127,7 +133,7 @@ if ($env:CCF_TEST_MODE -eq 'pinned' -and -not $global:waited) { throw 'Pinned cl
         self.assertIn('Cleanup complete', result.stdout)
         result=self.run_fixture('drift')
         self.assertNotEqual(result.returncode,0)
-        self.assertIn('ownership token', result.stderr)
+        self.assertIn("Resource group 'audit-test-rg' exists without this lab's exact ownership token.", result.stderr)
         self.assertNotIn('MUTATION OR UNEXPECTED',result.stderr)
 
     def test_preflight_uses_complete_workspace_inventories(self):
