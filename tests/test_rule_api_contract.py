@@ -16,13 +16,16 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:CCF_DEPLOY_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Deployment script did not parse' }
 $guidFunction = @($ast.EndBlock.Statements | Where-Object {
-    $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-LabResourceGuid'
+    $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in 'Get-LabResourceGuid','Get-LabRuleDefinitions','Get-CheckedContentInventory'
 })
 $ruleBlock = @($ast.EndBlock.Statements | Where-Object {
     $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$rules\s*=\s*@\('
 })
-if ($guidFunction.Count -ne 1 -or $ruleBlock.Count -ne 1) { throw 'Expected one real GUID helper and one rule deployment block' }
-. ([scriptblock]::Create($guidFunction[0].Extent.Text))
+if ($guidFunction.Count -ne 3 -or $ruleBlock.Count -ne 1) { throw 'Expected one real GUID helper and one rule deployment block' }
+foreach ($definition in $guidFunction) { . ([scriptblock]::Create($definition.Extent.Text)) }
+function Get-GroupInventory { return @() }
+function Write-JsonAtomic { param($Path,$Value) if ($null -ne $Value.sentinelRulesEnabled) { throw "Premature enabled verdict" } }
+$subscriptionId='mock'
 $script:state = @{ ownerToken = '00000000-0000-0000-0000-000000000001'; workbookId = '00000000-0000-0000-0000-000000000002' }
 $workspaceResourceId = '/subscriptions/mock/resourceGroups/mock/providers/Microsoft.OperationalInsights/workspaces/mock'
 $ResourceGroup = 'mock'
@@ -35,6 +38,12 @@ function global:az {
     $arguments = @($args | ForEach-Object { [string]$_ })
     $global:LASTEXITCODE = 0
     if ($arguments[0] -eq 'resource' -and $arguments[1] -eq 'list') { return '[]' }
+    if ($arguments[2] -eq 'GET') {
+        $url = $arguments[[array]::IndexOf($arguments, '--url') + 1]
+        $name = ($url -split '\?')[0].Split('/')[-1]
+        if ($env:CCF_FAULT -eq 'readback') { return (@{name=$name;properties=@{enabled=$EnableSentinelRules}} | ConvertTo-Json -Compress) }
+        return (@{name=$name} | ConvertTo-Json -Compress)
+    }
     if ($arguments[0] -ne 'rest' -or $arguments[[array]::IndexOf($arguments, '--method') + 1] -ne 'PUT') {
         throw ('Unexpected mocked Azure call: ' + ($arguments -join ' '))
     }
@@ -45,7 +54,14 @@ function global:az {
     if (-not $bodyArg.StartsWith('@')) { throw 'Expected a local JSON body file' }
     $body = Get-Content -LiteralPath $bodyArg.Substring(1) -Raw | ConvertFrom-Json
     $global:RuleRequests.Add(@{ url = $url; body = $body })
-    return (@{ name = $name } | ConvertTo-Json -Compress)
+    $props=@{enabled=$body.properties.enabled}
+    switch ($env:CCF_FAULT) {
+        'string' { $props.enabled='false' }
+        'opposite' { $props.enabled=-not $body.properties.enabled }
+        'missing' { $props=@{} }
+        'readback' { $props=@{} }
+    }
+    return (@{ name = $name; properties=$props } | ConvertTo-Json -Compress)
 }
 & ([scriptblock]::Create($ruleBlock[0].Extent.Text))
 'RESULT:' + (ConvertTo-Json -InputObject @($global:RuleRequests.ToArray()) -Depth 20 -Compress)
@@ -54,6 +70,19 @@ function global:az {
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not available")
 class RuleApiContractTests(unittest.TestCase):
+    def test_rule_state_requires_boolean_confirmation(self):
+        for fault in ('string','missing','opposite','readback'):
+            with self.subTest(fault=fault):
+                result=subprocess.run(
+                    ['pwsh','-NoProfile','-NonInteractive','-Command',HARNESS],
+                    env={**os.environ,'CCF_DEPLOY_SCRIPT':str(DEPLOY_SCRIPT),'CCF_FAULT':fault},
+                    text=True,capture_output=True,timeout=30)
+                if fault == 'readback':
+                    self.assertEqual(result.returncode,0,result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertIn('Boolean enabled state', result.stderr)
+
     def test_all_five_put_bodies_use_supported_stable_properties(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):

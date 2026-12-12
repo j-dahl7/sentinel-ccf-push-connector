@@ -94,30 +94,7 @@ function Get-LabResourceGuid {
     return [guid]::new([byte[]]$hash[0..15]).ToString()
 }
 
-function Get-PagedAzRestValues {
-    param([Parameter(Mandatory)] [string]$InitialUrl)
-    $items = [System.Collections.Generic.List[object]]::new()
-    $nextUrl = $InitialUrl
-    $pageCount = 0
-    while ($nextUrl) {
-        $pageCount++
-        if ($pageCount -gt 100) {
-            throw 'Azure REST pagination exceeded 100 pages.'
-        }
-        if ($nextUrl -match '^https?://') {
-            $parsed = [uri]$nextUrl
-            if ($parsed.Scheme -ne 'https' -or $parsed.Host -ne 'management.azure.com' -or $parsed.UserInfo) {
-                throw "Azure returned an untrusted pagination URL '$nextUrl'."
-            }
-        }
-        $page = az rest --method GET --url $nextUrl | ConvertFrom-Json
-        foreach ($item in @($page.value)) {
-            $items.Add($item)
-        }
-        $nextUrl = [string]$page.nextLink
-    }
-    return @($items)
-}
+. (Join-Path $ScriptDir 'Private-Inventory.ps1')
 
 $extensions = @(az extension list --output json | ConvertFrom-Json)
 if (@($extensions | Where-Object { $_.name -eq 'log-analytics' }).Count -eq 0) {
@@ -129,12 +106,17 @@ if (-not $account -or $account.id -ne $state.subscriptionId -or $account.tenantI
     throw 'The active Azure subscription or tenant does not match the ownership manifest.'
 }
 
-$group = az group show --name $ResourceGroup --output json | ConvertFrom-Json
-$workspace = az monitor log-analytics workspace show `
+$subscriptionId = $state.subscriptionId
+$groupId = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"
+$group = az group show --name $ResourceGroup --subscription $subscriptionId --output json | ConvertFrom-Json
+$workspace = az monitor log-analytics workspace show --subscription $subscriptionId `
     --resource-group $ResourceGroup `
     --workspace-name $WorkspaceName `
     --output json | ConvertFrom-Json
 $workspaceId = $workspace.id
+if ($workspaceId -isnot [string] -or $workspaceId -ne "$groupId/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName") {
+    throw 'Workspace is outside the verified scope.'
+}
 $ownerMarker = "[nlzt-owner:$($state.ownerToken)]"
 
 Write-Host "`n=== CCF Push Connector Lab Validation ===" -ForegroundColor Cyan
@@ -143,7 +125,7 @@ Write-Host "Workspace:      $WorkspaceName"
 
 Write-Host "`n--- Infrastructure ---" -ForegroundColor Yellow
 Test-Check 'Exact resource group is owner tagged' {
-    $group.name -eq $ResourceGroup -and $group.tags.'nlzt-owner' -eq $state.ownerToken
+    $group.id -eq $groupId -and $group.name -eq $ResourceGroup -and $group.tags.'nlzt-owner' -eq $state.ownerToken
 }
 Test-Check 'Exact workspace exists in the owned group' {
     $workspace.name -eq $WorkspaceName -and
@@ -151,7 +133,7 @@ Test-Check 'Exact workspace exists in the owned group' {
     $workspace.tags.'nlzt-owner' -eq $state.ownerToken
 }
 Test-Check 'Exact Sentinel onboarding state exists' {
-    $sentinel = az rest --method GET `
+    $sentinel = az rest --method GET --subscription $subscriptionId `
         --url "$workspaceId/providers/Microsoft.SecurityInsights/onboardingStates/default?api-version=2024-03-01" `
         | ConvertFrom-Json
     $sentinel.name -eq 'default'
@@ -159,7 +141,7 @@ Test-Check 'Exact Sentinel onboarding state exists' {
 
 Write-Host "`n--- Data Connector ---" -ForegroundColor Yellow
 Test-Check 'Exact Feodotracker connector definition exists' {
-    $connector = az rest --method GET `
+    $connector = az rest --method GET --subscription $subscriptionId `
         --url "$workspaceId/providers/Microsoft.SecurityInsights/dataConnectorDefinitions/$($state.connectorDefinitionName)?api-version=2022-09-01-preview" `
         | ConvertFrom-Json
     $connector.name -eq $state.connectorDefinitionName -and
@@ -169,14 +151,14 @@ Test-Check 'Exact Feodotracker connector definition exists' {
 
 Write-Host "`n--- Data Ingestion ---" -ForegroundColor Yellow
 Test-Check 'FeodoTracker_CL table has data' {
-    $result = az monitor log-analytics query `
+    $result = az monitor log-analytics query --subscription $subscriptionId `
         --workspace $workspace.customerId `
         --analytics-query 'FeodoTracker_CL | take 1' `
         | ConvertFrom-Json
     @($result).Count -gt 0
 }
 Test-Check 'Data was ingested in the last 24 hours' {
-    $result = az monitor log-analytics query `
+    $result = az monitor log-analytics query --subscription $subscriptionId `
         --workspace $workspace.customerId `
         --analytics-query 'FeodoTracker_CL | where TimeGenerated > ago(24h) | count' `
         | ConvertFrom-Json
@@ -200,14 +182,16 @@ foreach ($ruleName in $expectedRules) {
         $matches.Count -eq 1 -and
         $matches[0].properties.displayName -eq $ruleName -and
         ([string]$matches[0].properties.description).Contains($ownerMarker) -and
-        [bool]$matches[0].properties.enabled -eq [bool]$state.sentinelRulesEnabled
+        $matches[0].properties.enabled -is [bool] -and
+        $state.sentinelRulesEnabled -is [bool] -and
+        $matches[0].properties.enabled -eq $state.sentinelRulesEnabled
     }
 }
 
 Write-Host "`n--- Workbook ---" -ForegroundColor Yellow
 Test-Check 'Exact owned Threat Intelligence Dashboard workbook' {
     $subscriptionId = $state.subscriptionId
-    $workbook = az rest --method GET `
+    $workbook = az rest --method GET --subscription $subscriptionId `
         --url "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Insights/workbooks/$($state.workbookId)?api-version=2022-04-01" `
         | ConvertFrom-Json
     $workbook.name -eq $state.workbookId -and
