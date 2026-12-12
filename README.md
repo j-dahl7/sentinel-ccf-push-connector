@@ -38,7 +38,7 @@ Feodo currently reports empty datasets and may retain old indicator rows. A legi
 
 Rule 5 correlates `CommonSecurityLog` only and restricts fresh source ingestion to its one-hour schedule before the join. The seven-day indicator lookback remains. Since November 13, 2026 the indicator side also requires `last_seen` within seven days; see [Indicator recency](#indicator-recency). The default query and workbook no longer assume retired `DnsEvents` collection; map modern DNS/ASIM data into the documented canonical columns and test it separately. Statistical/baseline rules intentionally retain their full windows; they can repeat observations. An IP match is a triage lead, not proof of compromise.
 
-Scheduled ingestion runs at minute 17 every six hours and a dispatch can ingest only from the repository's default branch with its explicit boolean enabled. GitHub scheduling is best-effort. Repository writers remain a credential trust boundary; use protected environments and reviewed federation where appropriate before production use. No account settings, secrets, live feeds, or cloud resources were changed by this source repair.
+The configured schedule targets minute 17 every six hours when the workflow is enabled. A dispatch can ingest only from the repository's default branch with its explicit boolean enabled. GitHub scheduling is best-effort. Repository writers remain a credential trust boundary; use protected environments and reviewed federation where appropriate before production use. No account settings, secrets, live feeds, or cloud resources were changed by this source repair.
 
 
 Build a custom Microsoft Sentinel connector using the Codeless Connector Framework (CCF) Push mode. Ingests real botnet C2 threat intelligence from [abuse.ch Feodotracker](https://feodotracker.abuse.ch/).
@@ -141,7 +141,7 @@ production use.
 | **Python sender** | Fetches abuse.ch → transforms → POSTs to DCE via OAuth |
 | **Analytics rules** | 5 KQL detection rules (4 feed analysis + 1 network TI correlation) |
 | **Hunting queries** | 5 proactive threat hunting queries |
-| **GitHub Actions** | Scheduled ingestion workflow (every 6 hours) |
+| **GitHub Actions** | Ingestion workflow configured for a six-hour schedule |
 | **Workbook** | Threat Intelligence Dashboard (5 panels) |
 
 ## Quick Start
@@ -255,7 +255,7 @@ validation, and cleanup refuse ambiguous or foreign resources without it.
 ## Scheduled Ingestion Safety
 
 The workflow validates pull requests and default manual runs without ingesting.
-Scheduled runs execute every six hours; a manual run pushes only when
+Check the workflow status and recent successful runs before relying on the six-hour schedule. An empty source poll can succeed without sending any rows. A manual run pushes only when
 `perform_ingest` is explicitly enabled. Tests run before the sender, repository
 permissions are read-only, and terminal authentication, validation, ingestion,
 or rate-limit failure exits the job nonzero. Store all five `CCF_*` values as
@@ -359,10 +359,17 @@ After reviewing the preview, run the cleanup:
 ./scripts/Deploy-Lab.ps1 -ProjectName "ccf-push-lab" -Destroy
 ```
 
-**The entire resource group is deleted**, including unrelated resources
-added later. Review the inventory and full group ID, verify that the group is
-dedicated to this lab and stop if any resource is unexpected. The snapshot
-cannot prevent concurrent changes.
+**Deletion covers the entire group.** Use an exclusive sandbox. Cleanup
+accepts only the exact workspace and deterministic workbook with matching
+ownership tags in the top-level inventory. It refuses other listed resources,
+including unrecorded portal or package artifacts. Review those separately
+against the original deployment records and dependencies. Keep the manifest
+until you can verify a new preview. Never retag an unrelated resource.
+
+The script rechecks group ownership and membership immediately before deletion.
+The top-level inventory cannot verify every child inside the workspace or rule
+out concurrent changes after the final read. Review those separately before
+proceeding.
 
 `-Destroy -WhatIf` makes read-only checks and deletes nothing. The live command
 requires the local manifest plus an exact subscription, tenant, group name, and
