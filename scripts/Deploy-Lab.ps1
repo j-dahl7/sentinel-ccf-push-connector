@@ -165,7 +165,7 @@ function Assert-StateMatchesAccount {
         [Parameter(Mandatory)] [object]$Account
     )
 
-    if ($State.subscriptionId -isnot [string] -or $State.tenantId -isnot [string] -or
+    if ($State -isnot [pscustomobject] -or $State.subscriptionId -isnot [string] -or $State.tenantId -isnot [string] -or
         $State.ownerToken -isnot [string] -or $State.schemaVersion -ne 1 -or
         $State.projectName -ne $ProjectName -or
         $State.resourceGroup -ne $ResourceGroup -or
@@ -186,6 +186,28 @@ function Assert-OwnedResourceGroup {
     if ($Group.id -isnot [string] -or $Group.id -ne $groupId -or $Group.tags.'nlzt-owner' -isnot [string] -or
         $Group.name -ne $State.resourceGroup -or $Group.tags.'nlzt-owner' -ne $State.ownerToken) {
         throw "Resource group '$ResourceGroup' exists without this lab's exact ownership token. Refusing to adopt, overwrite, or delete it."
+    }
+}
+
+function Assert-CleanupInventory {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Inventory)
+    $workbookId = Get-LabResourceGuid -ResourceKey 'workbook'
+    $expectedWorkbookId = "$groupId/providers/Microsoft.Insights/workbooks/$workbookId"
+    foreach ($resource in $Inventory) {
+        # Only these two top-level identities are created and tagged by this deployer.
+        # Portal-created objects need separate ownership review before group cleanup.
+        if ($resource.name -isnot [string] -or $resource.type -isnot [string] -or
+            $resource.tags.'nlzt-owner' -isnot [string] -or $resource.tags.'nlzt-owner' -cne $state.ownerToken -or
+            $resource.tags.'nlzt-lab' -isnot [string] -or $resource.tags.'nlzt-lab' -cne 'sentinel-ccf-push') {
+            throw 'Unverified resource in group. Review portal artifacts and other resources separately. State retained.'
+        }
+        if ($resource.id -eq $expectedWorkspaceId -and $resource.name -eq $WorkspaceName -and
+            $resource.type -eq 'Microsoft.OperationalInsights/workspaces') { continue }
+        if ($resource.id -eq $expectedWorkbookId -and $resource.name -eq $workbookId -and
+            $state.workbookId -is [string] -and $state.workbookId -eq $workbookId -and
+            $resource.type -eq 'Microsoft.Insights/workbooks' -and
+            $resource.tags.'hidden-title' -is [string] -and $resource.tags.'hidden-title' -ceq $WorkbookDisplayName) { continue }
+        throw 'Unrecognized resource in group. Ownership tags alone are insufficient. State retained.'
     }
 }
 
@@ -452,7 +474,7 @@ Write-Host "  Subscription: $($account.name) ($($account.id))" -ForegroundColor 
 $state = $null
 if (Test-Path -LiteralPath $StatePath) {
     try {
-        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -NoEnumerate
     }
     catch {
         throw "State file '$StatePath' is unreadable or invalid JSON. Refusing to continue."
@@ -477,8 +499,13 @@ if ($Destroy) {
     Write-Host "Cleanup scope $groupId"
     if ($resourceGroupObject) {
         $inventory = @(Get-GroupInventory)
-        Write-Warning "Deleting the entire group also removes unrelated resources. Inventory count $($inventory.Count)."
+        Write-Host "Top-level inventory count $($inventory.Count)."
         foreach ($resource in $inventory) { Write-Host "  $($resource.id)" }
+        try { Assert-CleanupInventory -Inventory $inventory }
+        catch {
+            if (-not $WhatIfPreference) { throw }
+            Write-Warning "Cleanup blocked. $($_.Exception.Message)"
+        }
     }
     if (-not $PSCmdlet.ShouldProcess($groupId, 'Delete the exact owner-tagged resource group and wait for completion')) {
         Write-Host "`nCleanup preview complete; no resources were deleted." -ForegroundColor Yellow
@@ -490,6 +517,12 @@ if ($Destroy) {
         $freshGroup = Get-AzureResourceGroup -Name $ResourceGroup
         if (-not $freshGroup) { throw 'Resource group disappeared. State retained for investigation.' }
         Assert-OwnedResourceGroup -Group $freshGroup -State $state
+        $currentInventory = @(Get-GroupInventory)
+        Assert-CleanupInventory -Inventory $currentInventory
+        if ($inventory.Count -ne $currentInventory.Count -or
+            @($currentInventory | Where-Object { $_.id -notin $inventory.id }).Count) {
+            throw 'Resource group membership changed after review. State retained.'
+        }
         az group delete --name $ResourceGroup --subscription $subscriptionId --yes --output none
         if ($LASTEXITCODE -ne 0) { throw 'Group deletion failed. State retained.' }
         az group wait --name $ResourceGroup --deleted --subscription $subscriptionId

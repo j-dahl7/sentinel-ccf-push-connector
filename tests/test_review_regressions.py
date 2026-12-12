@@ -71,6 +71,20 @@ function global:az {
     # explicit scope would now target the wrong subscription.
     if (($args -join ' ') -notmatch '--subscription sub(?: |$)') { throw 'Unpinned request' }
     if ($args[0] -eq 'resource' -and $args[1] -eq 'list') {
+        $global:inventoryReads++
+        if ($env:CCF_TEST_MODE -in 'owned','removed','extra','tag','unknown') {
+            $workspace = @{ id='/subscriptions/sub/resourceGroups/audit-test-rg/providers/Microsoft.OperationalInsights/workspaces/audit-test-law'
+                name='audit-test-law'; type='Microsoft.OperationalInsights/workspaces'
+                tags=@{'nlzt-owner'='00000000-0000-0000-0000-000000000001';'nlzt-lab'='sentinel-ccf-push'} }
+            $resources = @($workspace)
+            if ($env:CCF_TEST_MODE -eq 'unknown') { $workspace.id += '-other' }
+            if ($global:inventoryReads -eq 2) {
+                if ($env:CCF_TEST_MODE -eq 'removed') { return '[]' }
+                if ($env:CCF_TEST_MODE -eq 'tag') { $workspace.tags.'nlzt-owner'='changed' }
+                if ($env:CCF_TEST_MODE -eq 'extra') { $resources += @{ id='/subscriptions/sub/resourceGroups/audit-test-rg/providers/test/foreign' } }
+            }
+            return (ConvertTo-Json -InputObject $resources -Depth 5 -Compress)
+        }
         if ($env:CCF_TEST_MODE -eq 'destroy') { return '[{"id":"/subscriptions/sub/resourceGroups/audit-test-rg/providers/test/other"}]' }
         if (($args -join ' ') -match 'OperationalInsights/workspaces') {
             return '[{"id":"/subscriptions/sub/resourceGroups/audit-test-rg/providers/Microsoft.OperationalInsights/workspaces/audit-test-law","type":"Microsoft.OperationalInsights/workspaces","name":"audit-test-law","tags":{"nlzt-owner":"00000000-0000-0000-0000-000000000001"}}]'
@@ -90,8 +104,8 @@ function global:az {
         if ($env:CCF_TEST_MODE -eq 'drift' -and $global:shows -eq 2) { return $group.Replace('/sub/','/other/') }
         return $group
     }
-    if ($args[0] -eq 'group' -and $env:CCF_TEST_MODE -eq 'pinned') {
-        if ($args[1] -eq 'delete' -and $global:shows -eq 2) { $global:deleted=$true; return }
+    if ($args[0] -eq 'group' -and $env:CCF_TEST_MODE -in 'owned','pinned') {
+        if ($args[1] -eq 'delete' -and $global:shows -eq 2 -and $global:inventoryReads -eq 2) { $global:deleted=$true; return }
         if ($args[1] -eq 'wait' -and $global:deleted) { $global:waited=$true; return }
     }
     if ($args[0] -eq 'rest' -and $args[2] -eq 'GET') {
@@ -111,8 +125,8 @@ function global:az {
     throw 'MUTATION OR UNEXPECTED CALL REFUSED BY TEST'
 }
 $params=@{ ProjectName='audit-test'; WhatIf=$true }
-if ($env:CCF_TEST_MODE -in 'destroy','drift','pinned') { $params.Destroy=$true }
-if ($env:CCF_TEST_MODE -in 'drift','pinned','rerun') { $params.WhatIf=$false }
+if ($env:CCF_TEST_MODE -in 'destroy','drift','pinned','owned','removed','extra','tag','unknown') { $params.Destroy=$true }
+if ($env:CCF_TEST_MODE -in 'drift','pinned','rerun','owned','removed','extra','tag','unknown') { $params.WhatIf=$false }
 if ($env:CCF_TEST_MODE -eq 'enable') { $params.EnableSentinelRules=$true }
 # Keep the original exception message independent of terminal width and ANSI
 # formatting. The default error view can wrap a phrase across decorated lines.
@@ -136,6 +150,18 @@ if ($env:CCF_TEST_MODE -eq 'pinned' -and -not $global:waited) { throw 'Pinned cl
         self.assertIn("Resource group 'audit-test-rg' exists without this lab's exact ownership token.", result.stderr)
         self.assertNotIn('MUTATION OR UNEXPECTED',result.stderr)
 
+    def test_group_inventory_must_be_owned_and_unchanged(self):
+        result=self.run_fixture('owned')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('Cleanup complete', result.stdout)
+        for mode,message in [('removed','membership changed'),('extra','Unverified resource'),
+                             ('tag','Unverified resource'),('unknown','Unrecognized resource')]:
+            with self.subTest(mode=mode):
+                result=self.run_fixture(mode)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(message,result.stderr)
+                self.assertNotIn('MUTATION OR UNEXPECTED',result.stderr)
+
     def test_preflight_uses_complete_workspace_inventories(self):
         result=self.run_fixture('deploy')
         self.assertEqual(result.returncode,0,result.stderr)
@@ -154,6 +180,7 @@ if ($env:CCF_TEST_MODE -eq 'pinned' -and -not $global:waited) { throw 'Pinned cl
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('Cleanup preview complete',result.stdout)
         self.assertIn('/providers/test/other',result.stdout)
+        self.assertIn('Cleanup blocked',result.stdout)
 
     def test_deploy_rejects_broken_packaging_before_mutation(self):
         result=self.run_fixture('deploy', True)
